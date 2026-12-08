@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RV wind monitor v0.14: risk engine + NWS alerts + WxAlerts CWOP/APRS, AWC METAR and CoAgMET + MQTT GPS + SQLite history."""
+"""RV wind monitor v0.15: risk engine + NWS alerts + WxAlerts CWOP/APRS, AWC METAR and CoAgMET + MQTT GPS + SQLite history."""
 import argparse
 import json
 import logging
@@ -451,6 +451,99 @@ RISK_FIELDS = (('max_sustained_crosswind','max30_sustained_crosswind_mph'),
                ('max_crosswind','max30_crosswind_mph'),
                ('max_peak_gust','peak30_gust_mph'))
 
+def duration(s):
+    import re
+    m = re.fullmatch(r'P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?', s)
+    if not m:
+        raise ValueError('Unsupported duration: '+s)
+    d,h,mn,sec = (float(x or 0) for x in m.groups())
+    return timedelta(days=d,hours=h,minutes=mn,seconds=sec)
+
+def value_at(series, when):
+    for item in series.get('values', []):
+        start, span = item['validTime'].split('/')
+        start = dt(start)
+        end = dt(span) if not span.startswith('P') else start + duration(span)
+        if start <= when < end:
+            return item['value']
+    return None
+
+def mph(value, unit):
+    if value is None: return None
+    factors = {'km_h-1': 0.621371192, 'm_s-1': 2.23693629, 'kn': 1.15077945, 'mi_h-1': 1}
+    return value * factors[unit.split(':')[-1]]
+
+
+def forecast_changed(a,b):
+    return (bearing_distance(a['latitude'],a['longitude'],b['latitude'],b['longitude'])[0]>=5
+            or a['heading_valid']!=b['heading_valid'] or (b['heading_valid'] and difference(a['track'],b['track'])>=30))
+
+def forecast_summary(points, requested, args):
+    fields=('sustained_crosswind_mph','gust_crosswind_mph','total_gust_mph')
+    out={k:max((p[k] for p in points if p.get(k) is not None),default=None) for k in fields}
+    complete=sum(all(p.get(k) is not None for k in fields) for p in points)
+    rank=max((sum(v>=t for t in ts) for k,ts in zip(fields,(args.sustained_thresholds,args.crosswind_thresholds,args.gust_thresholds)) if (v:=out[k]) is not None),default=0)
+    out.update(level=RISK_NAMES[rank] if rank or (requested and complete==requested) else 'unknown',points_requested=requested,points_successful=complete,points=points)
+    return out
+
+class GridForecast:
+    def __init__(self,args):
+        self.args=args
+        self.cache={}
+    def get(self,url,ttl):
+        now=elapsed_clock()
+        self.cache={k:v for k,v in self.cache.items() if now-v[0]<86400}
+        if url in self.cache and now-self.cache[url][0]<ttl: return self.cache[url][1]
+        with urlopen(Request(url,headers={'User-Agent':self.args.nws_user_agent,'Accept':'application/geo+json'}),timeout=8) as response:
+            data=json.load(response)['properties']
+        self.cache[url]=(elapsed_clock(),data)
+        return data
+    def fetch(self,gps,stop):
+        a=self.args; points=[]; errors=[]
+        samples=[('local',0,0)]
+        if gps['heading_valid']:
+            samples += [('local',a.local_radius,0)] + [('ahead',d,o) for d in ((a.local_radius+a.ahead_radius)/2,a.ahead_radius) for o in (-a.half_angle,0,a.half_angle)]
+        for zone,d,o in samples:
+            if stop.is_set(): break
+            lat,lon=destination(gps['latitude'],gps['longitude'],gps['track']+o,d)
+            try:
+                point=self.get(f'https://api.weather.gov/points/{lat:.4f},{lon:.4f}',86400)
+                url=point['forecastGridData']
+                if not url.startswith('https://api.weather.gov/gridpoints/'): raise ValueError('Unexpected grid URL')
+                grid=self.get(url,a.forecast_interval)
+                points.append(dict(zone=zone,distance_miles=d,latitude=lat,longitude=lon,grid_id=point['gridId'],grid=grid))
+            except Exception as e: errors.append(f'{lat:.4f},{lon:.4f}: {e}')
+        return dict(points=points,errors=errors,requested={z:sum(x[0]==z for x in samples) for z in ('local','ahead')})
+
+def forecast_view(batch,gps,args,now,clock):
+    out=dict(source='NWS_GRID',status='disabled' if args.no_forecast else 'unknown',errors=batch.get('errors',[]),scope='sampled points; not a route forecast',gust_direction_source='sustained_proxy')
+    origin=batch.get('gps'); age=clock-batch.get('fetched',0)
+    valid=bool(gps and origin and not forecast_changed(origin,gps) and age<=args.forecast_interval+90)
+    if origin: out['status']='stale' if not valid else 'ok'
+    for z in ('local','ahead'):
+        rows=[]; requested=batch.get('requested',{}).get(z,0)
+        for p in batch.get('points',[]) if valid else []:
+            if p['zone']!=z: continue
+            try:
+                grid=p['grid']; updated=dt(grid['updateTime']); hours=(now-updated).total_seconds()/3600
+                if not -0.1<=hours<=24: continue
+                distance=bearing_distance(gps['latitude'],gps['longitude'],p['latitude'],p['longitude'])[0]
+                eta=now+timedelta(hours=distance/max(gps['speed_mph'],1)) if gps['heading_valid'] else now
+                def speed(key):
+                    series=grid.get(key,{}); v=value_at(series,eta)
+                    return finite(mph(v,series['uom'])) if v is not None else None
+                w,g= speed('windSpeed'),speed('windGust'); direction=finite(value_at(grid.get('windDirection',{}),eta))
+                def cross(v):
+                    return abs(v*math.sin(math.radians(direction-gps['track']))) if gps['heading_valid'] and v is not None and direction is not None else None
+                rows.append(dict(**{k:v for k,v in p.items() if k!='grid'},eta=eta.isoformat(),update_time=updated.isoformat(),update_age_hours=round(hours,2),wind_mph=w,direction=direction,sustained_crosswind_mph=cross(w),gust_crosswind_mph=cross(g),total_gust_mph=g))
+            except (ValueError,TypeError,KeyError,AttributeError): continue
+        out[z]=forecast_summary(rows,requested,args)
+    if valid:
+        n=sum(out[z]['points_successful'] for z in ('local','ahead')); total=sum(out[z]['points_requested'] for z in ('local','ahead'))
+        out['status']='ok' if n==total and total else 'partial' if any(out[z]['points'] for z in ('local','ahead')) else 'error'
+        if out['status']=='ok' and any(p['update_age_hours']>=12 for z in ('local','ahead') for p in out[z]['points']): out['status']='aged'
+    return out
+
 class RiskEngine:
     def __init__(self, args):
         self.args = args
@@ -593,7 +686,7 @@ def main():
     p.add_argument("--no-mqtt", action="store_true", help="Standalone simulation")
     p.add_argument("--nws-interval", type=int, default=300)
     p.add_argument("--no-nws", action="store_true")
-    p.add_argument("--nws-user-agent", default="RVWind/0.14 (personal RV weather monitor)")
+    p.add_argument("--nws-user-agent", default="RVWind/0.15 (personal RV weather monitor)")
     p.add_argument('--self-test', action='store_true', help='Offline deterministic risk tests')
     p.add_argument('--sustained-thresholds', nargs=3, type=float, default=(15,25,35))
     p.add_argument('--crosswind-thresholds', nargs=3, type=float, default=(20,30,40))
@@ -602,7 +695,10 @@ def main():
     p.add_argument('--clear-seconds', type=float, default=120)
     p.add_argument('--gps-timeout', type=float, default=30)
     p.add_argument('--log-level', choices=['DEBUG','INFO','WARNING','ERROR'], default='INFO')
+    p.add_argument("--no-forecast", action="store_true")
+    p.add_argument("--forecast-interval", type=int, default=600)
     args=p.parse_args()
+    if args.forecast_interval<60: p.error("Forecast interval must be >=60 seconds")
     logging.basicConfig(level=args.log_level, format='%(asctime)s %(levelname)s %(message)s')
     if not math.isfinite(args.gps_timeout) or args.gps_timeout <= 0: p.error('Invalid GPS timeout')
     for ts in (args.sustained_thresholds,args.crosswind_thresholds,args.gust_thresholds):
@@ -758,6 +854,23 @@ def main():
                 if elapsed_clock()-start >= args.nws_interval: break
                 if g and (bearing_distance(gps['latitude'],gps['longitude'],g['latitude'],g['longitude'])[0]>=5 or gps['heading_valid']!=g['heading_valid'] or (g['heading_valid'] and difference(gps['track'],g['track'])>=30)) and elapsed_clock()-start>=60: break
     if not args.no_nws: threads.append(threading.Thread(target=nws_worker, daemon=True))
+    forecast_state={}
+    def forecast_worker():
+        grid=GridForecast(args)
+        while not stop.is_set():
+            gps=current_gps()
+            if not gps:
+                stop.wait(1); continue
+            start=elapsed_clock()
+            batch=grid.fetch(gps,stop)
+            with lock:
+                forecast_state.update(batch,gps=gps,fetched=elapsed_clock())
+            logging.info('Forecast: %s/%s grids retrieved',len(batch['points']),sum(batch['requested'].values()))
+            for error in batch['errors']: logging.warning('Forecast: %s',error)
+            while not stop.wait(1):
+                g=current_gps(); elapsed=elapsed_clock()-start
+                if elapsed>=args.forecast_interval or (g and elapsed>=60 and forecast_changed(gps,g)): break
+    if not args.no_forecast: threads.append(threading.Thread(target=forecast_worker,daemon=True))
     for thread in threads: thread.start()
     last_publish=0
     last_status=None
@@ -804,6 +917,9 @@ def main():
                 logging.debug(f"NWS: {nws['status']} | {len(nws['alerts'])} relevant alerts")
                 for alert in nws['alerts']:
                     logging.debug(f"  {alert['event']} | {', '.join(alert['relevance'])} | {alert['headline']}")
+                with lock:
+                    forecast_batch=forecast_state.copy()
+                result['forecast']=forecast_view(forecast_batch,gps,args,datetime.now(timezone.utc),elapsed_clock())
                 result['risk']=risk_engine.update(result,elapsed_clock())
                 status_key=(gps_status['status'],status,nws['status'],result['risk']['local']['level'],result['risk']['ahead']['level'])
                 if status_key != last_status:
