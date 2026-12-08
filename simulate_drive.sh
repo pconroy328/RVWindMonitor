@@ -1,8 +1,10 @@
 #!/bin/bash
 
 BROKER="${1:-localhost}"
-LAT=40.0503
-LON=-105.0494
+LAT=41.1200
+LON=-104.9000
+SPEED=60.0
+TRACK=270.0
 
 for ((i=0; i<120; i++)); do
     mosquitto_pub -h "$BROKER" -t GPS -m "{
@@ -12,13 +14,13 @@ for ((i=0; i<120; i++)); do
         \"mode\": \"3D\",
         \"latitude\": $LAT,
         \"longitude\": $LON,
-        \"speed\": 60.0,
-        \"track\": 0.0
+        \"speed\": $SPEED,
+        \"track\": $TRACK
     }"
 
-    printf "GPS: %s, %s\n" "$LAT" "$LON"
+    printf "GPS: %s, %s | Heading: %s | Speed: %s mph\n" \
+        "$LAT" "$LON" "$TRACK" "$SPEED"
 
-    LAT=$(awk -v lat="$LAT" 'BEGIN {printf "%.7f", lat+0.001207}')
-
+    LON=$(awk -v lon="$LON" 'BEGIN {printf "%.7f", lon-0.001602}')
     sleep 5
 done

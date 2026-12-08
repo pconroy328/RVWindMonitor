@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RV wind monitor v0.12: risk engine + NWS alerts + WxAlerts CWOP/APRS, AWC METAR and CoAgMET + MQTT GPS + SQLite history."""
+"""RV wind monitor v0.14: risk engine + NWS alerts + WxAlerts CWOP/APRS, AWC METAR and CoAgMET + MQTT GPS + SQLite history."""
 import argparse
 import json
 import logging
@@ -18,6 +18,9 @@ except ImportError:
 
 API = "https://api.wxalerts.org/stations"
 EARTH_MI = 3958.7613
+
+def elapsed_clock():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 def dt(s):
     try:
@@ -142,12 +145,12 @@ class CoAgMET:
         return data
 
     def __call__(self, gps):
-        if self.metadata is None or time.monotonic() - self.refreshed >= 86400:
+        if self.metadata is None or elapsed_clock() - self.refreshed >= 86400:
             metadata = self.fetch("metadata.json", {"units": "us"})
             if not any(isinstance(m, dict) and "lat" in m and "lon" in m for m in metadata.values()):
                 raise ValueError("Unexpected CoAgMET metadata")
             self.metadata = metadata
-            self.refreshed = time.monotonic()
+            self.refreshed = elapsed_clock()
         nearby = {}
         for sid, m in self.metadata.items():
             if not isinstance(m, dict) or m.get("active") not in (True, "active"):
@@ -245,6 +248,11 @@ def cached_stations(db, gps, radius, now, history_window):
 
 def analyze(stations, gps, now, args):
     local, ahead = [], []
+    stages = [(args.ahead_radius, args.half_angle, "primary")]
+    for radius, angle, label in [(40,45,"expanded"),(50,60,"extended")]:
+        stage = (min(args.collection_radius,max(args.ahead_radius,radius)), max(args.half_angle,angle), label)
+        if stage[:2] != stages[-1][:2]: stages.append(stage)
+    max_radius, max_angle, _ = stages[-1]
     counts = dict(stations_received=len(stations), no_recent_wind=0, no_gust_in_window=0)
     for s in stations:
         try:
@@ -254,10 +262,10 @@ def analyze(stations, gps, now, args):
         except (KeyError, TypeError, ValueError):
             continue
         dist, bearing = bearing_distance(gps["latitude"], gps["longitude"], lat, lon)
-        if dist > args.ahead_radius:
+        if dist > max_radius:
             continue
         zone = "local" if dist <= args.local_radius else (
-            "ahead" if gps["heading_valid"] and difference(bearing, gps["track"]) <= args.half_angle else None)
+            "ahead" if gps["heading_valid"] and difference(bearing, gps["track"]) <= max_angle else None)
         if not zone:
             continue
         speeds = series(s, "wind_speed")
@@ -325,6 +333,7 @@ def analyze(stations, gps, now, args):
             peak60_wind_mph=speed60[1] if speed60 else None,
             max60_sustained_crosswind_mph=round(speed_cross60[1],1) if speed_cross60 else None,
             distance_miles=round(dist, 1), bearing=round(bearing),
+            _distance=dist, _offset=difference(bearing,gps["track"]) if gps["heading_valid"] else None,
             roadside_hint="RWS" in name.upper() or "RWIS" in name.upper(),
             wind_mph=latest_speed[1] if latest_speed else None,
             latest_gust_mph=latest_gust[1] if latest_gust else None,
@@ -341,16 +350,23 @@ def analyze(stations, gps, now, args):
             latest_age_min=round(age_minutes(latest_any),1),
             peak_age_min=round(age_minutes(peak30[0]),1) if peak30 else None,
             peak60_age_min=round(age_minutes(peak60[0]),1) if peak60 else None,
-            fresh_usable=any(age_minutes(t) <= args.max_age and nearest_direction(directions,t,0) is not None for t,v in speeds+gusts30),
+            fresh_usable=any(age_minutes(t) <= args.max_age and direction_for(t)[0] is not None for t,v in speeds) or any(age_minutes(t) <= args.max_age and direction_for(t,True)[0] is not None for t,v in gusts30),
             gust_sample_count=len(gusts30),
             gust_sample_count_60=len(gusts))
         (local if zone=="local" else ahead).append(row)
+    candidates = ahead
+    for radius, angle, stage in stages:
+        ahead = [r for r in candidates if r["_distance"] <= radius and r["_offset"] <= angle]
+        if not gps["heading_valid"] or sum(r["fresh_usable"] for r in ahead) >= 3: break
+    for r in local + candidates:
+        r.pop("_distance"); r.pop("_offset")
     def best(rows, field):
-        eligible = [r for r in rows if r[field] is not None]
+        eligible = [r for r in rows if r[field] is not None and (not field.startswith(("peak30", "max30")) or r["network"] != "AWC" or r["fresh_usable"])]
         return max(eligible, key=lambda r:r[field]) if eligible else None
     def zone_summary(rows):
         n=sum(r["fresh_usable"] for r in rows)
         return dict(station_count=len(rows), fresh_usable_count=n,
+                    aged_metar=[dict(id=r["id"], age_min=r["latest_age_min"], wind_mph=r["wind_mph"], gust_mph=r["latest_gust_mph"]) for r in rows if r["network"]=="AWC" and r["latest_age_min"]>args.max_age],
                     coverage=("unknown" if n==0 else "limited" if n<3 else "moderate" if n<5 else "good"),
                     max_peak_gust=best(rows,"peak30_gust_mph"),
                     max_sustained_wind=best(rows,"peak30_wind_mph"),
@@ -367,7 +383,7 @@ def analyze(stations, gps, now, args):
                 primary_window_minutes=args.primary_window,
                 history_window_minutes=args.history_window,
                 gps=gps, local=zone_summary(local),
-                ahead=zone_summary(ahead), diagnostics=counts,
+                ahead=dict(zone_summary(ahead), search=dict(stage=stage, min_miles=args.local_radius, max_miles=radius, half_angle=angle)), diagnostics=counts,
                 note="Station observations, not measured at RV or guaranteed to lie on route. Crosswind assumes current heading.")
 
 NWS_EVENTS = {
@@ -443,6 +459,10 @@ class RiskEngine:
 
     def update(self, result, clock):
         output = {}
+        previous = getattr(self,"last_clock",None)
+        self.last_clock = clock
+        if previous is not None and clock-previous > 15:
+            for state in self.state.values(): state["since"] = None
         for zone, state in self.state.items():
             summary = result[zone]
             values = [finite((summary.get(key) or {}).get(field)) for key,field in RISK_FIELDS]
@@ -504,6 +524,7 @@ def self_test(args):
     check('immediate escalation',run([station(35)],e,0)['local']['level'],'high')
     check('margin prevents clearing',run([station(29)],e,200)['local']['level'],'high')
     check('clearing starts',run([station()],e,201)['local']['level'],'high')
+    for tick in range(206,320,5): run([station()],e,tick)
     check('hold before timeout',run([station()],e,320)['local']['level'],'high')
     check('clear at timeout',run([station()],e,321)['local']['level'],'normal')
     run([station(45)],e,322)
@@ -518,6 +539,15 @@ def self_test(args):
     empty=analyze([],dict(heading_valid=False),now,args)
     check('GPS loss retains severe warning',e.update(empty,501)['local']['level'],'severe')
     check('GPS loss invalidates normal',RiskEngine(args).update(empty,501)['local']['level'],'unknown')
+    check('expanded window',analyze([station(miles=35)],gps,now,args)['ahead']['search']['stage'],'extended')
+    check('extended station included',analyze([station(miles=45)],gps,now,args)['ahead']['fresh_usable_count'],1)
+    check('primary sufficient',analyze([station(miles=m) for m in (15,20,25,45)],gps,now,args)['ahead']['search']['stage'],'primary')
+    check('expanded sufficient',analyze([station(miles=m) for m in (15,20,35)],gps,now,args)['ahead']['search']['stage'],'expanded')
+    aged=station(age=25); aged['network']='AWC'
+    check('aged METAR supplemental',len(analyze([aged],gps,now,args)['local']['aged_metar']),1)
+    check('aged METAR excluded from primary',analyze([aged],gps,now,args)['local']['max_peak_gust'],None)
+    e=RiskEngine(args); run([station(45)],e,0); run([station()],e,5)
+    check('suspend does not clear warning',run([station()],e,500)['local']['level'],'severe')
     print('All offline risk and GPS tests passed.')
 
 
@@ -563,7 +593,7 @@ def main():
     p.add_argument("--no-mqtt", action="store_true", help="Standalone simulation")
     p.add_argument("--nws-interval", type=int, default=300)
     p.add_argument("--no-nws", action="store_true")
-    p.add_argument("--nws-user-agent", default="RVWind/0.12 (personal RV weather monitor)")
+    p.add_argument("--nws-user-agent", default="RVWind/0.14 (personal RV weather monitor)")
     p.add_argument('--self-test', action='store_true', help='Offline deterministic risk tests')
     p.add_argument('--sustained-thresholds', nargs=3, type=float, default=(15,25,35))
     p.add_argument('--crosswind-thresholds', nargs=3, type=float, default=(20,30,40))
@@ -628,7 +658,7 @@ def main():
             with lock:
                 if state["gps"] and fix_time < dt(state["gps"]["gps_time"]): return
                 state["gps"]=gps
-                state["received"]=time.monotonic()
+                state["received"]=elapsed_clock()
         except (ValueError,TypeError,KeyError,json.JSONDecodeError):
             pass
     # Compatible with Paho 1.x (Ubuntu apt) and Paho 2.x legacy callbacks.
@@ -660,9 +690,22 @@ def main():
             fix = dict(latitude=args.lat,longitude=args.lon,speed_mph=args.speed,track=args.heading%360,heading_valid=args.speed>=args.min_heading_speed,gps_time=datetime.now(timezone.utc).isoformat())
             return fix, dict(status='simulated',age_seconds=0,fix_age_seconds=0,last_fix=fix)
         with lock:
-            return gps_snapshot(state,args.gps_timeout,time.monotonic(),datetime.now(timezone.utc))
+            return gps_snapshot(state,args.gps_timeout,elapsed_clock(),datetime.now(timezone.utc))
     def current_gps():
         return current_snapshot()[0]
+    def wait_for_collection(gps, start, interval):
+        # A 15-mile displacement consumes most of the 20-mile collection buffer.
+        # Rate-limit early requests to once per 60 seconds per provider.
+        while not stop.is_set():
+            elapsed = elapsed_clock() - start
+            if elapsed >= interval:
+                return
+            g = current_gps()
+            if g and elapsed >= 60 and bearing_distance(
+                    gps['latitude'], gps['longitude'], g['latitude'], g['longitude'])[0] >= 15:
+                logging.info("GPS moved at least 15 miles; refreshing weather collection")
+                return
+            stop.wait(min(1, interval - elapsed))
     def worker(name, interval, fetch):
         connection = open_database(args.database)
         try:
@@ -671,24 +714,24 @@ def main():
                 if not gps:
                     stop.wait(1)
                     continue
-                start = time.monotonic()
+                start = elapsed_clock()
                 try:
                     fresh = fetch(gps)
                     if fresh is None:
                         with lock:
                             health[name].update(status="out_of_coverage",error=None,consecutive_failures=0,fetched=0)
-                        stop.wait(interval)
+                        wait_for_collection(gps, start, interval)
                         continue
                     n = save_observations(connection,fresh,datetime.now(timezone.utc))
                     with lock:
-                        health[name].update(status="ok",error=None,consecutive_failures=0,fetched=time.monotonic())
+                        health[name].update(status="ok",error=None,consecutive_failures=0,fetched=elapsed_clock())
                     logging.info(f"{name}: {len(fresh)} returned, {n} saved")
                 except Exception as e:
                     connection.rollback()
                     with lock:
                         health[name].update(status="error",error=str(e),consecutive_failures=health[name]["consecutive_failures"]+1)
                     logging.warning(f"{name}: request failed: {e}")
-                stop.wait(max(0,interval-(time.monotonic()-start)))
+                wait_for_collection(gps, start, interval)
         finally:
             connection.close()
     threads = [threading.Thread(target=worker,args=(name,*config),daemon=True) for name,config in providers.items()]
@@ -699,7 +742,7 @@ def main():
             if not gps:
                 stop.wait(1)
                 continue
-            start = time.monotonic()
+            start = elapsed_clock()
             batch = fetch_nws(gps, args, stop)
             with lock:
                 # Preserve unexpired prior alerts on partial or failed requests.
@@ -707,13 +750,13 @@ def main():
                     merged = {a['id']: dict(a, cached=True) for a in nws_state['alerts']}
                     merged.update({a['id']: a for a in batch['alerts']})
                     batch['alerts'] = list(merged.values())
-                nws_state.update(batch, gps=gps, fetched=time.monotonic(), status='ok' if batch['checked']==batch['requested'] else 'partial' if batch['checked'] else 'error')
+                nws_state.update(batch, gps=gps, fetched=elapsed_clock(), status='ok' if batch['checked']==batch['requested'] else 'partial' if batch['checked'] else 'error')
             logging.info(f"NWS: {batch['checked']}/{batch['requested']} points checked, {len(batch['alerts'])} alerts")
             for error in batch['errors']: logging.warning('NWS: %s', error)
             while not stop.wait(1):
                 g = current_gps()
-                if time.monotonic()-start >= args.nws_interval: break
-                if g and (bearing_distance(gps['latitude'],gps['longitude'],g['latitude'],g['longitude'])[0]>=5 or gps['heading_valid']!=g['heading_valid'] or (g['heading_valid'] and difference(gps['track'],g['track'])>=30)) and time.monotonic()-start>=60: break
+                if elapsed_clock()-start >= args.nws_interval: break
+                if g and (bearing_distance(gps['latitude'],gps['longitude'],g['latitude'],g['longitude'])[0]>=5 or gps['heading_valid']!=g['heading_valid'] or (g['heading_valid'] and difference(gps['track'],g['track'])>=30)) and elapsed_clock()-start>=60: break
     if not args.no_nws: threads.append(threading.Thread(target=nws_worker, daemon=True))
     for thread in threads: thread.start()
     last_publish=0
@@ -721,8 +764,8 @@ def main():
     try:
         while True:
             gps,gps_status=current_snapshot()
-            if time.monotonic()-last_publish>=5:
-                history=cached_stations(db,gps,args.ahead_radius,
+            if elapsed_clock()-last_publish>=5:
+                history=cached_stations(db,gps,args.collection_radius,
                                         datetime.now(timezone.utc),max(args.history_window,args.awc_max_age)) if gps else []
                 result=analyze(history,gps or dict(heading_valid=False),datetime.now(timezone.utc),args)
                 result['gps_status']=gps_status
@@ -733,7 +776,7 @@ def main():
                     h = {name: info.copy() for name,info in health.items()}
                 for name, info in h.items():
                     fetched=info.pop("fetched")
-                    info["age_seconds"]=round(time.monotonic()-fetched,1) if fetched else None
+                    info["age_seconds"]=round(elapsed_clock()-fetched,1) if fetched else None
                     if info["status"]=="ok" and info["age_seconds"] > providers[name][0]+90: info["status"]="stale"
                 statuses=[v["status"] for v in h.values() if v["status"] != "out_of_coverage"]
                 status="ok" if all(v=="ok" for v in statuses) else "degraded" if "ok" in statuses else "error" if "error" in statuses else "unknown"
@@ -747,7 +790,7 @@ def main():
                     nws = nws_state.copy()
                 origin = nws.pop('gps')
                 fetched = nws.pop('fetched')
-                nws['age_seconds'] = round(time.monotonic()-fetched,1) if fetched else None
+                nws['age_seconds'] = round(elapsed_clock()-fetched,1) if fetched else None
                 nws['alerts'] = [a for a in nws['alerts'] if dt(a['expires']) > datetime.now(timezone.utc)]
                 if not gps and nws['status'] != 'disabled':
                     nws['status']='stale' if origin else 'unknown'
@@ -756,11 +799,12 @@ def main():
                 if nws['status'] in ('stale','partial','error'):
                     nws['alerts']=[dict(a,cached=True) for a in nws['alerts']]
                 nws['scope']='sampled points only; not full area coverage'
+                nws['location_basis']='current_fix' if gps and nws['status']=='ok' else 'last_checked_position'
                 result['nws_alerts']=nws
                 logging.debug(f"NWS: {nws['status']} | {len(nws['alerts'])} relevant alerts")
                 for alert in nws['alerts']:
                     logging.debug(f"  {alert['event']} | {', '.join(alert['relevance'])} | {alert['headline']}")
-                result['risk']=risk_engine.update(result,time.monotonic())
+                result['risk']=risk_engine.update(result,elapsed_clock())
                 status_key=(gps_status['status'],status,nws['status'],result['risk']['local']['level'],result['risk']['ahead']['level'])
                 if status_key != last_status:
                     logging.log(logging.WARNING if gps_status['status'] in ('unknown','stale') or status!='ok' or any(result['risk'][z]['level'] in ('high','severe') for z in ('local','ahead')) else logging.INFO,'GPS=%s API=%s NWS=%s local=%s ahead=%s',*status_key)
@@ -787,7 +831,7 @@ def main():
                     z=result[zone]
                     c=z["max_sustained_crosswind"]
                     logging.debug(f"  {zone}: {z['network_counts']} | sustained crosswind " + (f"{c['max30_sustained_crosswind_mph']:.1f} mph ({c['id']})" if c else "--"))
-                last_publish=time.monotonic()
+                last_publish=elapsed_clock()
             time.sleep(1)
     except KeyboardInterrupt:
         logging.info("\nStopping.")
