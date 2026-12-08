@@ -31,6 +31,7 @@ recreational vehicles and other high-profile vehicles.
 - Paho MQTT
 - MQTT broker
 - MQTT WebSocket listener for the dashboard
+- sqlite3
 
 ## Installation
 
