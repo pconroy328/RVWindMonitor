@@ -1,4 +1,11 @@
 #!/bin/bash
+#
+#
+# RV Wind Monitor - Simulate Driving
+# Copyright (c) 2026 Patrick Conroy - DoNotFreezeSoftware.com
+# SPDX-License-Identifier: MIT
+#
+#
 set -euo pipefail
 BROKER="${1:-localhost}"
 LOCATION="${2:-cheyenne}"
