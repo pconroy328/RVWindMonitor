@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+#
+#
+# RV Wind Monitor
+# Copyright (c) 2026 Patrick Conroy - DoNotFreezeSoftware.com
+# SPDX-License-Identifier: MIT
+#
+#
 """RV wind monitor v0.16: risk engine + NWS alerts + WxAlerts CWOP/APRS, AWC METAR and CoAgMET + MQTT GPS + SQLite history."""
 import argparse
 import json
